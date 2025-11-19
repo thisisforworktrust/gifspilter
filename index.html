@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>REAL GIF Frame Splitter</title>
+<style>
+    body {
+        background: #111;
+        color: #fff;
+        font-family: Arial;
+        text-align: center;
+        padding: 20px;
+    }
+    #frames { 
+        display: flex; 
+        flex-wrap: wrap; 
+        gap: 10px; 
+        justify-content: center;
+        margin-top: 20px;
+    }
+    canvas {
+        background:#222;
+        border:1px solid #444;
+    }
+</style>
+</head>
+<body>
+<h1>REAL GIF Frame Splitter</h1>
+<input type="file" id="file" accept="image/gif">
+<div id="status"></div>
+<div id="frames"></div>
+
+<script>
+// --- REAL GIF DECODER (from scratch, no libraries) ---
+/* Lightweight decoder based on the original LZW + GIF89a spec */
+
+function Stream(data) {
+    this.data = data;
+    this.pos = 0;
+    this.readByte = () => this.data[this.pos++];
+    this.readBytes = n => this.data.subarray(this.pos, this.pos += n);
+}
+
+function lzwDecode(minCodeSize, data) {
+    let pos = 0;
+    const readCode = size => {
+        let code = 0;
+        for (let i=0; i<size; i++) {
+            if (data[pos>>3] & (1 << (pos & 7))) code |= 1 << i;
+            pos++;
+        }
+        return code;
+    };
+
+    let clear = 1 << minCodeSize;
+    let end = clear + 1;
+    let codeSize = minCodeSize + 1;
+    let dict = [];
+
+    const reset = () => {
+        dict = [];
+        for (let i=0; i<clear; i++) dict[i] = [i];
+        dict[clear] = [];
+        dict[end] = null;
+        codeSize = minCodeSize + 1;
+    };
+
+    reset();
+    let out = [];
+    let last;
+
+    while (true) {
+        let code = readCode(codeSize);
+        if (code === clear) reset();
+        else if (code === end) break;
+        else {
+            let cur;
+            if (code < dict.length) cur = dict[code];
+            else cur = last.concat(last[0]);
+
+            out.push(...cur);
+
+            if (last) dict.push(last.concat(cur[0]));
+
+            last = cur;
+            if (dict.length === 1 << codeSize && codeSize < 12) codeSize++;
+        }
+    }
+    return out;
+}
+
+function parseGIF(buffer) {
+    const bytes = new Uint8Array(buffer);
+    const st = new Stream(bytes);
+
+    // Header
+    st.readBytes(6);
+
+    const width = st.readByte() | (st.readByte() << 8);
+    const height = st.readByte() | (st.readByte() << 8);
+    const packed = st.readByte();
+    const gctFlag = packed & 0x80;
+    const gctSize = 1 << ((packed & 7) + 1);
+    st.readBytes(2);
+
+    let gct = null;
+    if (gctFlag) gct = st.readBytes(gctSize * 3);
+
+    let frames = [];
+    let gce = {};
+
+    while (true) {
+        let block = st.readByte();
+
+        if (block === 0x2C) {
+            // Image descriptor
+            let left = st.readByte() | (st.readByte() << 8);
+            let top = st.readByte() | (st.readByte() << 8);
+            let w = st.readByte() | (st.readByte() << 8);
+            let h = st.readByte() | (st.readByte() << 8);
+            let p = st.readByte();
+
+            let lctFlag = p & 0x80;
+            let interlace = p & 0x40;
+            let lctSize = 1 << ((p & 7) + 1);
+
+            let lct = lctFlag ? st.readBytes(lctSize * 3) : null;
+
+            const lzwMin = st.readByte();
+
+            let blocks = [];
+            let size;
+            while ((size = st.readByte()) !== 0) 
+                blocks.push(...st.readBytes(size));
+
+            let indexStream = lzwDecode(lzwMin, new Uint8Array(blocks));
+
+            frames.push({
+                left, top, w, h,
+                lct: lct || gct,
+                interlace,
+                gce,
+                indexStream
+            });
+
+        } else if (block === 0x21) {
+            let label = st.readByte();
+            if (label === 0xF9) {
+                st.readByte();
+                let p = st.readByte();
+                let delay = st.readByte() | (st.readByte() << 8);
+                let tc = st.readByte();
+                st.readByte();
+                gce = { p, delay, tc };
+            } else {
+                let size;
+                while ((size = st.readByte()) !== 0)
+                    st.readBytes(size);
+            }
+
+        } else if (block === 0x3B) break;
+        else break;
+    }
+
+    return { width, height, frames };
+}
+
+function renderFrame(globalW, globalH, frame) {
+    let canvas = document.createElement("canvas");
+    canvas.width = globalW;
+    canvas.height = globalH;
+    let ctx = canvas.getContext("2d");
+
+    let img = ctx.createImageData(frame.w, frame.h);
+    let rgb = frame.lct;
+
+    let p = 0;
+    for (let i=0; i<frame.indexStream.length; i++) {
+        let idx = frame.indexStream[i] * 3;
+        img.data[p++] = rgb[idx];
+        img.data[p++] = rgb[idx+1];
+        img.data[p++] = rgb[idx+2];
+        img.data[p++] = 255;
+    }
+
+    ctx.putImageData(img, frame.left, frame.top);
+    return canvas;
+}
+
+document.getElementById("file").onchange = async function() {
+    let file = this.files[0];
+    if (!file) return;
+
+    document.getElementById("status").innerText = "Reading GIF…";
+    let buffer = await file.arrayBuffer();
+
+    document.getElementById("status").innerText = "Decoding…";
+    let gif = parseGIF(buffer);
+
+    document.getElementById("frames").innerHTML = "";
+    document.getElementById("status").innerText =
+        "Extracted " + gif.frames.length + " frames";
+
+    gif.frames.forEach((f, i) => {
+        let c = renderFrame(gif.width, gif.height, f);
+        c.title = "Right-click → Save Frame " + (i+1);
+        document.getElementById("frames").appendChild(c);
+    });
+};
+</script>
+
+</body>
+</html>
